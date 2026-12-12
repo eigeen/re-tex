@@ -2,12 +2,31 @@ use std::borrow::Cow;
 use std::io::{self, Write as _};
 
 use byteorder::{LE, ReadBytesExt, WriteBytesExt};
-use ddsfile::{AlphaMode, D3D10ResourceDimension, Dds, DxgiFormat, NewDxgiParams};
+use ddsfile::{AlphaMode, D3D10ResourceDimension, DataFormat as _, Dds, DxgiFormat, NewDxgiParams};
 use num_traits::FromPrimitive;
 
 use crate::error::{Error, Result};
 use crate::format::TexFormat;
 use crate::gdf;
+
+/// The RE3 build of the legacy header carries a date for a version.
+const RE3_VERSION: u32 = 190820018;
+
+/// Versions whose texture data is stored as it is. Every other version past the legacy ones may hold GDeflate data,
+/// which the file itself confirms: MH Wilds (241106027), RE9 (250813143), Pragmata and MH Stories 3 (251111100) do;
+/// Onimusha keeps 251111100 uncompressed, and a version not known yet is checked the same way.
+const PLAIN_VERSIONS: &[u32] = &[
+    28,        // MH Rise
+    30,        // RE8
+    34,        // RE2/3 RT
+    35,        // RE7 RT
+    143221013, // RE4, SF6
+    240606151, // Dead Rising
+    240701001, // Onimusha 2
+    241101895, // SF6 (as RE Mesh Editor lists it)
+    760230703, // DD2 (old)
+    251211553, // DD2
+];
 
 #[derive(Debug, Clone, better_default::Default)]
 pub struct TexHeader {
@@ -23,9 +42,9 @@ pub struct TexHeader {
     pub format: TexFormat,
     pub swizzle_control: i32,
     pub cubemap_marker: u32,
-    unkn04: u8,
-    unkn05: u8,
-    null0: u16,
+    /// Bit 0: the full-size mips are in the same path under `streaming/`. Bits 7–12: the texture type; bits 13–15:
+    /// how many mips the streamed copy adds.
+    pub flags: u32,
     // swizzle data
     pub swizzle_height_depth: u8,
     pub swizzle_width: u8,
@@ -52,7 +71,7 @@ impl TexHeader {
         this.height = reader.read_u16::<LE>()?;
         this.depth = reader.read_u16::<LE>()?;
 
-        if this.version > 11 && this.version != 190820018 {
+        if this.is_modern() {
             this.tex_count = reader.read_u8()?;
             this.mipmap_header_size = reader.read_u8()?;
             this.mipmap_count = this.mipmap_header_size / MipEntry::SIZE as u8;
@@ -67,23 +86,15 @@ impl TexHeader {
         this.format = format;
         this.swizzle_control = reader.read_i32::<LE>()?;
         this.cubemap_marker = reader.read_u32::<LE>()?;
-        this.unkn04 = reader.read_u8()?;
-        this.unkn05 = reader.read_u8()?;
-        this.null0 = reader.read_u16::<LE>()?;
+        this.flags = reader.read_u32::<LE>()?;
 
-        if this.version > 27 && this.version != 190820018 {
+        if this.version > 27 && this.version != RE3_VERSION {
             // swizzle data
             this.swizzle_height_depth = reader.read_u8()?;
             this.swizzle_width = reader.read_u8()?;
             this.null1 = reader.read_u16::<LE>()?;
             this.seven = reader.read_u16::<LE>()?;
             this.one = reader.read_u16::<LE>()?;
-        }
-
-        if this.swizzle_control == 1 {
-            return Err(Error::Unimplemented(
-                "Swizzle not implemented yet.".to_string(),
-            ));
         }
 
         Ok(this)
@@ -99,7 +110,7 @@ impl TexHeader {
         writer.write_u16::<LE>(self.height)?;
         writer.write_u16::<LE>(self.depth)?;
 
-        if self.version > 11 && self.version != 190820018 {
+        if self.is_modern() {
             writer.write_u8(self.tex_count)?;
             writer.write_u8(self.mipmap_header_size)?;
         } else {
@@ -110,11 +121,9 @@ impl TexHeader {
         writer.write_u32::<LE>(self.format as u32)?;
         writer.write_i32::<LE>(self.swizzle_control)?;
         writer.write_u32::<LE>(self.cubemap_marker)?;
-        writer.write_u8(self.unkn04)?;
-        writer.write_u8(self.unkn05)?;
-        writer.write_u16::<LE>(self.null0)?;
+        writer.write_u32::<LE>(self.flags)?;
 
-        if self.version > 27 && self.version != 190820018 {
+        if self.version > 27 && self.version != RE3_VERSION {
             writer.write_u8(self.swizzle_height_depth)?;
             writer.write_u8(self.swizzle_width)?;
             writer.write_u16::<LE>(self.null1)?;
@@ -124,14 +133,32 @@ impl TexHeader {
 
         Ok(writer.into_inner())
     }
+
+    /// The header of RE7 and the first RE2, DMC5 and RE3 builds lists mips before images; later ones the reverse.
+    fn is_modern(&self) -> bool {
+        self.version > 11 && self.version != RE3_VERSION
+    }
+
+    /// Whether the full-size mips are in a copy of this file under `streaming/`.
+    pub fn has_streaming(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// The size of mip `level`.
+    pub fn mip_size(&self, level: usize) -> (u32, u32) {
+        let at = |size: u16| (size as u32 >> level).max(1);
+        (at(self.width), at(self.height))
+    }
 }
 
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct MipEntry {
-    offset: u64,
-    scanline_length: u32,
-    uncompressed_size: u32,
+    /// Where the mip starts in the file, as stored uncompressed.
+    pub offset: u64,
+    /// The bytes of a row of pixels or blocks, padding included.
+    pub scanline_length: u32,
+    pub uncompressed_size: u32,
 }
 
 impl MipEntry {
@@ -141,374 +168,262 @@ impl MipEntry {
     where
         R: io::Read,
     {
-        let mut buf = [0; Self::SIZE];
-        reader.read_exact(&mut buf)?;
-        unsafe { Ok(std::mem::transmute::<[u8; 16], MipEntry>(buf)) }
+        Ok(Self {
+            offset: reader.read_u64::<LE>()?,
+            scanline_length: reader.read_u32::<LE>()?,
+            uncompressed_size: reader.read_u32::<LE>()?,
+        })
     }
 
     pub fn as_bytes(&self) -> [u8; Self::SIZE] {
-        unsafe { std::mem::transmute::<MipEntry, [u8; 16]>(self.clone()) }
+        let mut bytes = [0; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.offset.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.scanline_length.to_le_bytes());
+        bytes[12..].copy_from_slice(&self.uncompressed_size.to_le_bytes());
+        bytes
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone)]
+/// Where one mip's GDeflate data is, from the end of these headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompressionInfo {
-    compressed_size: u32,
-    compressed_offset: u32,
+    pub compressed_size: u32,
+    pub compressed_offset: u32,
 }
 
 impl CompressionInfo {
-    const SIZE: usize = size_of::<CompressionInfo>();
-
-    pub fn from_reader<R>(reader: &mut R) -> Result<Self>
-    where
-        R: io::Read,
-    {
-        let mut buf = [0; Self::SIZE];
-        reader.read_exact(&mut buf)?;
-        unsafe { Ok(std::mem::transmute::<[u8; 8], CompressionInfo>(buf)) }
-    }
-
-    pub fn as_bytes(&self) -> [u8; Self::SIZE] {
-        unsafe { std::mem::transmute::<CompressionInfo, [u8; 8]>(self.clone()) }
-    }
+    const SIZE: usize = 8;
 }
 
-#[derive(Clone)]
-pub struct MipData {
-    pub entry: MipEntry,
-    pub compression_info: CompressionInfo,
-    pub texture_data: Vec<u8>,
-
-    pub is_gdeflate: bool,
+/// How a file stores its texture data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Layout {
+    /// Each mip where its `MipEntry` says.
+    Plain,
+    /// A `CompressionInfo` per mip where the first mip would start, then the data they point into. A level may be
+    /// stored as it is, which its data's missing GDeflate magic tells.
+    GDeflate(Vec<CompressionInfo>),
 }
 
-impl std::fmt::Debug for MipData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MipData")
-            .field("entry", &self.entry)
-            .field("compression_info", &self.compression_info)
-            .field("texture_data.len()", &self.texture_data.len())
-            .field("is_gdeflate", &self.is_gdeflate)
-            .finish()
-    }
-}
-
-impl MipData {
-    pub fn new(entry: MipEntry, compression_info: CompressionInfo, texture_data: Vec<u8>) -> Self {
-        let is_gdeflate = texture_data.len() >= 2 && texture_data[0..2] == [0x04, 0xFB];
-        Self {
-            entry,
-            compression_info,
-            texture_data,
-            is_gdeflate,
-        }
-    }
-
-    pub fn uncompressed_data(
-        &self,
-        decompressor: Option<&mut gdf::GDfDecompressor>,
-    ) -> Result<Cow<'_, Vec<u8>>> {
-        if self.is_gdeflate {
-            // let mut decompressor = gdf::GDfDecompressor::new()?;
-            let decompressor = if let Some(decompressor) = decompressor {
-                decompressor
-            } else {
-                &mut gdf::GDfDecompressor::new()?
-            };
-            let out_data = decompressor.decompress(&self.texture_data)?;
-            Ok(Cow::Owned(out_data))
-        } else {
-            Ok(Cow::Borrowed(&self.texture_data))
-        }
-    }
-
-    pub fn is_compressed(&self) -> bool {
-        self.is_gdeflate
-    }
-}
-
+/// A tex file read into memory; a mip is decompressed and unpadded only when asked for.
 #[derive(Debug, Clone)]
 pub struct Tex {
     pub header: TexHeader,
-    pub mip_datas: Vec<MipData>,
-    // // wilds
-    // image_header_list: Vec<u8>,
+    /// Per image, its mips from the largest.
+    pub mips: Vec<MipEntry>,
+    pub layout: Layout,
+    data: Vec<u8>,
 }
+
+/// The GDeflate stream magic: the stream id 4 and its complement.
+const GDEFLATE_MAGIC: [u8; 2] = [0x04, 0xFB];
 
 impl Tex {
     pub fn from_reader<R>(reader: &mut R) -> Result<Self>
     where
         R: io::Read,
     {
-        let header = TexHeader::from_reader(reader)?;
-
-        let num_mipmaps = header.mipmap_count as usize * header.tex_count as usize;
-        let mut mip_entries = Vec::with_capacity(num_mipmaps);
-        for _ in 0..num_mipmaps {
-            mip_entries.push(MipEntry::from_reader(reader)?);
-        }
-        let mut compression_infos = Vec::with_capacity(num_mipmaps);
-        for _ in 0..num_mipmaps {
-            compression_infos.push(CompressionInfo::from_reader(reader)?);
-        }
-
-        if mip_entries.len() != compression_infos.len() {
-            return Err(Error::Internal(
-                "mip_entries and compression_infos have different lengths".to_string(),
-            ));
-        }
-
         let mut data = Vec::new();
         reader.read_to_end(&mut data)?;
+        Self::from_bytes(data)
+    }
 
-        // read mipmap data
-        let mut mipmaps = Vec::with_capacity((header.tex_count * header.mipmap_count) as usize);
-        for (idx, (mip_entry, compression_info)) in
-            mip_entries.iter().zip(compression_infos.iter()).enumerate()
-        {
-            let start = compression_info.compressed_offset as usize;
-            let size = compression_info.compressed_size as usize;
-            let end = start.checked_add(size).ok_or_else(|| {
-                Error::InvalidTexData(format!(
-                    "Mipmap {idx} compressed range overflow: offset={start}, size={size}",
-                ))
-            })?;
-            let padding = if header.swizzle_control != 1 {
-                0
-            } else {
-                mip_entry.uncompressed_size - mip_entry.scanline_length
-            };
-            let mut mip_data = data
-                .get(start..end)
-                .ok_or_else(|| {
-                    Error::InvalidTexData(format!(
-                        "Mipmap {idx} compressed range out of bounds: offset={start}, size={size}, data_len={}",
-                        data.len(),
-                    ))
-                })?
-                .to_vec();
-            if padding > 0 {
-                mip_data.extend(vec![0u8; padding as usize]);
-            }
-            mipmaps.push(mip_data);
-        }
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        let mut reader = io::Cursor::new(&data);
+        let header = TexHeader::from_reader(&mut reader)?;
+        let count = header.mipmap_count as usize * header.tex_count as usize;
+        let mips = (0..count).map(|_| MipEntry::from_reader(&mut reader)).collect::<Result<Vec<_>>>()?;
+        let layout = Self::layout_of(&header, &mips, &data);
+        Ok(Self { header, mips, layout, data })
+    }
 
-        // collect MipData
-        let mip_datas: Vec<MipData> = mipmaps
-            .into_iter()
-            .zip(mip_entries)
-            .zip(compression_infos)
-            .map(|((data, entry), compression_info)| MipData::new(entry, compression_info, data))
+    /// Reads the GDeflate headers where a version may have them, and keeps them only if they describe the file:
+    /// some games store a GDeflate version uncompressed.
+    fn layout_of(header: &TexHeader, mips: &[MipEntry], data: &[u8]) -> Layout {
+        let version = header.version;
+        let may_compress = header.is_modern() && !PLAIN_VERSIONS.contains(&version);
+        let Some(first) = mips.first().filter(|_| may_compress) else { return Layout::Plain };
+        let start = first.offset as usize;
+        let infos: Option<Vec<CompressionInfo>> = (0..mips.len())
+            .map(|i| {
+                let at = start.checked_add(i * CompressionInfo::SIZE)?;
+                let bytes = data.get(at..at + CompressionInfo::SIZE)?;
+                Some(CompressionInfo {
+                    compressed_size: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    compressed_offset: u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                })
+            })
             .collect();
+        let Some(infos) = infos else { return Layout::Plain };
+        let data_start = start + mips.len() * CompressionInfo::SIZE;
+        let fits = |info: &CompressionInfo| {
+            info.compressed_size > 0
+                && data_start + info.compressed_offset as usize + info.compressed_size as usize <= data.len()
+        };
+        let consistent = infos.first().is_some_and(|info| info.compressed_offset == 0)
+            && infos.iter().all(fits)
+            && infos.windows(2).all(|pair| pair[1].compressed_offset >= pair[0].compressed_offset + pair[0].compressed_size);
+        if consistent {
+            Layout::GDeflate(infos)
+        } else {
+            Layout::Plain
+        }
+    }
 
-        // validate
-        let mut _idx = 0;
-        for _ in 0..header.tex_count {
-            for img_mip_idx in 0..header.mipmap_count {
-                let mip_data = &mip_datas[_idx];
-                if mip_data.uncompressed_data(None)?.len()
-                    != mip_data.entry.uncompressed_size as usize
-                        * u32::max(1, header.depth as u32 >> img_mip_idx) as usize
-                {
-                    return Err(Error::Internal(
-                        "Mipmap data size does not match mipmap entry size".to_string(),
-                    ));
+    pub fn mip_count(&self) -> usize {
+        self.header.mipmap_count as usize
+    }
+
+    /// The images of an array texture, or the faces of a cube map.
+    pub fn image_count(&self) -> usize {
+        self.header.tex_count as usize
+    }
+
+    fn mip_index(&self, image: usize, level: usize) -> Result<usize> {
+        if image >= self.image_count() || level >= self.mip_count() {
+            return Err(Error::Internal(format!("no mip {level} of image {image}")));
+        }
+        Ok(image * self.mip_count() + level)
+    }
+
+    /// Mip `level` of `image` as stored, decompressed: rows keep their padding.
+    pub fn stored_mip(&self, image: usize, level: usize) -> Result<Cow<'_, [u8]>> {
+        let index = self.mip_index(image, level)?;
+        let entry = &self.mips[index];
+        let size = entry.uncompressed_size as usize;
+        let bytes = match &self.layout {
+            Layout::Plain => {
+                let start = entry.offset as usize;
+                let range = start..start.checked_add(size).ok_or_else(|| out_of_bounds(index))?;
+                Cow::Borrowed(self.data.get(range).ok_or_else(|| out_of_bounds(index))?)
+            }
+            Layout::GDeflate(infos) => {
+                let info = infos[index];
+                let start = self.mips[0].offset as usize + infos.len() * CompressionInfo::SIZE + info.compressed_offset as usize;
+                let stored = &self.data[start..start + info.compressed_size as usize];
+                if stored.starts_with(&GDEFLATE_MAGIC) {
+                    Cow::Owned(gdf::GDfDecompressor::new()?.decompress(stored)?)
+                } else {
+                    Cow::Borrowed(stored)
                 }
-                _idx += 1;
             }
+        };
+        if bytes.len() < size {
+            return Err(Error::InvalidTexData(format!("mip {index} has {} bytes of {size}", bytes.len())));
         }
-
-        Ok(Tex { header, mip_datas })
+        Ok(bytes)
     }
 
-    /// Create a new Tex file data.
-    pub fn as_bytes(self) -> Result<Vec<u8>> {
-        let buf: Vec<u8> = Vec::new();
-        let mut writer = io::Cursor::new(buf);
-
-        writer.write_all(&self.header.as_bytes()?)?;
-        // write mipmap entries and compression infos
-        for mip_data in &self.mip_datas {
-            writer.write_all(&mip_data.entry.as_bytes())?;
+    /// Mip `level` of `image`, decompressed, its rows without the padding the engine aligns them to: what a DDS
+    /// holds for the mip.
+    pub fn mip(&self, image: usize, level: usize) -> Result<Cow<'_, [u8]>> {
+        if self.header.swizzle_control == 1 {
+            return Err(Error::Unimplemented("swizzled textures".to_string()));
         }
-        for mip_data in &self.mip_datas {
-            writer.write_all(&mip_data.compression_info.as_bytes())?;
+        if self.header.depth > 1 {
+            return Err(Error::Unimplemented("volume textures".to_string()));
         }
-        // write mipmap data
-        for mip_data in &self.mip_datas {
-            writer.write_all(&mip_data.texture_data)?;
+        let index = self.mip_index(image, level)?;
+        let format = self.dxgi_format()?;
+        let (width, height) = self.header.mip_size(level);
+        let row = format.get_pitch(width).ok_or(Error::UnsupportedTexFormat(self.header.format as u32))? as usize;
+        let rows = height.div_ceil(format.get_pitch_height()) as usize;
+        let pitch = (self.mips[index].scanline_length as usize).max(row);
+        let stored = self.stored_mip(image, level)?;
+        if stored.len() < pitch * (rows - 1) + row {
+            return Err(Error::InvalidTexData(format!("mip {index} is short of {rows} rows of {pitch} bytes")));
         }
-
-        Ok(writer.into_inner())
+        if pitch == row {
+            return Ok(match stored {
+                Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[..row * rows]),
+                Cow::Owned(mut bytes) => {
+                    bytes.truncate(row * rows);
+                    Cow::Owned(bytes)
+                }
+            });
+        }
+        Ok(Cow::Owned(stored.chunks(pitch).take(rows).flat_map(|line| &line[..row]).copied().collect()))
     }
 
-    /// Decompress all mipmaps.
-    pub fn batch_decompress(&mut self) -> Result<()> {
-        let mut decompressor = gdf::GDfDecompressor::new()?;
-
-        let mut curr_comp_offset = 0;
-        for mip_data in &mut self.mip_datas {
-            if !mip_data.is_compressed() {
-                // fix header
-                mip_data.compression_info.compressed_offset = curr_comp_offset;
-                curr_comp_offset += mip_data.compression_info.compressed_size;
-                continue;
-            }
-            let out_data = decompressor.decompress(&mip_data.texture_data)?;
-            // fix header
-            mip_data.compression_info.compressed_offset = curr_comp_offset;
-            mip_data.compression_info.compressed_size = out_data.len() as u32;
-            mip_data.is_gdeflate = false;
-            curr_comp_offset += out_data.len() as u32;
-
-            mip_data.texture_data = out_data;
-        }
-        Ok(())
+    fn dxgi_format(&self) -> Result<DxgiFormat> {
+        DxgiFormat::from_u32(self.header.format as u32).ok_or(Error::UnsupportedTexFormat(self.header.format as u32))
     }
 
-    /// Convert to DDS file.
-    ///
-    /// `mipmap_count` is the number of mipmaps to convert.
+    /// The file as read.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The file with every mip stored uncompressed, which any version reads.
+    pub fn decompressed(&self) -> Result<Tex> {
+        let Layout::GDeflate(_) = self.layout else { return Ok(self.clone()) };
+        let start = self.mips[0].offset as usize;
+        let mut data = self.data[..start].to_vec();
+        let mut mips = self.mips.clone();
+        for index in 0..mips.len() {
+            let (image, level) = (index / self.mip_count(), index % self.mip_count());
+            let bytes = self.stored_mip(image, level)?;
+            mips[index].offset = data.len() as u64;
+            data.extend_from_slice(&bytes[..mips[index].uncompressed_size as usize]);
+        }
+        let table = TexHeader::as_bytes(&self.header)?.len();
+        for (index, mip) in mips.iter().enumerate() {
+            let at = table + index * MipEntry::SIZE;
+            data[at..at + MipEntry::SIZE].copy_from_slice(&mip.as_bytes());
+        }
+        Ok(Tex { header: self.header.clone(), mips, layout: Layout::Plain, data })
+    }
+
+    /// The first image as a DDS, with mips `0..mipmap_count`.
     pub fn to_dds(&self, mipmap_count: usize) -> Result<Dds> {
-        if mipmap_count > self.mip_datas.len() {
+        if mipmap_count == 0 || mipmap_count > self.mip_count() {
             return Err(Error::Internal("mipmap_count is out of range".to_string()));
         }
-
-        // TODO: swizzle
-        let mipmaps = &self.mip_datas[0..mipmap_count];
-
-        let mut dds = Dds::new_dxgi(NewDxgiParams {
-            height: self.header.height as u32,
-            width: self.header.width as u32,
-            depth: Some(self.header.depth as u32),
-            format: DxgiFormat::from_u32(self.header.format as u32).unwrap(),
-            mipmap_levels: Some(mipmap_count as u32),
-            array_layers: None,
-            caps2: None,
-            is_cubemap: self.header.cubemap_marker != 0,
-            resource_dimension: D3D10ResourceDimension::Texture2D,
-            alpha_mode: AlphaMode::Unknown,
-        })?;
-
-        // decompress if needed
-        let has_compressed = mipmaps.iter().any(|mip_data| mip_data.is_compressed());
-        let mut decompressor = if has_compressed {
-            Some(gdf::GDfDecompressor::new()?)
-        } else {
-            None
-        };
-
-        let mut data: Vec<u8> = Vec::new();
-        for mip_data in mipmaps {
-            if mip_data.is_compressed() {
-                data.extend(mip_data.uncompressed_data(decompressor.as_mut())?.as_ref());
-            } else {
-                data.extend(mip_data.texture_data.as_slice());
-            }
+        let mut dds = self.new_dds(self.header.width as u32, self.header.height as u32, mipmap_count)?;
+        for level in 0..mipmap_count {
+            dds.data.extend_from_slice(&self.mip(0, level)?);
         }
-        dds.data = data;
-
         Ok(dds)
     }
 
-    /// Convert to Image struct.
-    #[cfg(feature = "image")]
-    pub fn to_rgba_image(&self, mipmap_idx: usize) -> Result<image::RgbaImage> {
-        if mipmap_idx >= self.mip_datas.len() {
-            return Err(Error::Internal("mipmap_idx is out of range".to_string()));
-        }
-
-        let dds = self.to_dds(mipmap_idx + 1)?;
-        let rgba_image = image_dds::image_from_dds(&dds, mipmap_idx as u32)?;
-
-        Ok(rgba_image)
+    fn new_dds(&self, width: u32, height: u32, mipmap_levels: usize) -> Result<Dds> {
+        Ok(Dds::new_dxgi(NewDxgiParams {
+            height,
+            width,
+            depth: None,
+            format: self.dxgi_format()?,
+            mipmap_levels: Some(mipmap_levels as u32),
+            array_layers: None,
+            caps2: None,
+            is_cubemap: false,
+            resource_dimension: D3D10ResourceDimension::Texture2D,
+            alpha_mode: AlphaMode::Unknown,
+        })?)
     }
+
+    /// Mip `level` of the first image, decoded; only that mip is read.
+    #[cfg(feature = "image")]
+    pub fn to_rgba_image(&self, level: usize) -> Result<image::RgbaImage> {
+        let (width, height) = self.header.mip_size(level);
+        let mut dds = self.new_dds(width, height, 1)?;
+        dds.data = self.mip(0, level)?.into_owned();
+        Ok(image_dds::image_from_dds(&dds, 0)?)
+    }
+
+    /// The largest mip, of the first image, that fits in `max` by `max` (the smallest when none does).
+    pub fn level_within(&self, max: u32) -> usize {
+        (0..self.mip_count())
+            .find(|&level| {
+                let (width, height) = self.header.mip_size(level);
+                width <= max && height <= max
+            })
+            .unwrap_or(self.mip_count().saturating_sub(1))
+    }
+}
+
+fn out_of_bounds(index: usize) -> Error {
+    Error::InvalidTexData(format!("mip {index} lies past the end of the file"))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TEST_FILE_GDF: &str = "test_files/ch04_000_0000_1002_MB.tex.241106027";
-    const TEST_FILE_NO_GDF: &str = "test_files/uncompress_ch04_000_0000_1001_ALBD.tex.241106027";
-    const TEST_FILE_LEGACY: &str = "test_files/s_menu_iam.tex.34";
-
-    #[test]
-    fn test_parse_tex() {
-        let data = std::fs::read(TEST_FILE_NO_GDF).unwrap();
-        let mut reader = std::io::Cursor::new(data);
-        let tex = Tex::from_reader(&mut reader).unwrap();
-        eprintln!("{:#?}", tex);
-    }
-
-    #[test]
-    fn test_parse_tex_gdf() {
-        let data = std::fs::read(TEST_FILE_GDF).unwrap();
-        let mut reader = std::io::Cursor::new(data);
-        let tex = Tex::from_reader(&mut reader).unwrap();
-        eprintln!("{:#?}", tex);
-    }
-
-    #[test]
-    fn test_parse_tex_legacy() {
-        let data = std::fs::read(TEST_FILE_LEGACY).unwrap();
-        let mut reader = std::io::Cursor::new(data);
-        let err = Tex::from_reader(&mut reader).unwrap_err();
-        assert!(matches!(err, crate::error::Error::InvalidTexData(_)));
-    }
-
-    #[test]
-    fn test_tex_header_rw() {
-        let mut data = std::fs::read(TEST_FILE_GDF).unwrap();
-        let mut reader = std::io::Cursor::new(&mut data);
-        let header = TexHeader::from_reader(&mut reader).unwrap();
-        let bytes = header.as_bytes().unwrap();
-        assert_eq!(bytes, &data[0..bytes.len()]);
-    }
-
-    #[test]
-    fn test_tex_rw() {
-        let mut data = std::fs::read(TEST_FILE_GDF).unwrap();
-        let mut reader = std::io::Cursor::new(&mut data);
-        let tex = Tex::from_reader(&mut reader).unwrap();
-        let bytes = tex.as_bytes().unwrap();
-        assert_eq!(data, bytes);
-    }
-
-    #[test]
-    fn test_1() {
-        let mut data = std::fs::read("test_files/ch04_000_0000_1001_ALBD.tex.241106027").unwrap();
-        let mut reader = std::io::Cursor::new(&mut data);
-        let mut tex = Tex::from_reader(&mut reader).unwrap();
-        tex.batch_decompress().unwrap();
-        let bytes = tex.as_bytes().unwrap();
-        std::fs::write("test_files/uncompress_.tex.241106027", &bytes).unwrap();
-
-        // read again
-        let mut reader = std::io::Cursor::new(bytes);
-        let tex = Tex::from_reader(&mut reader).unwrap();
-        eprintln!("{:#?}", tex);
-    }
-
-    #[test]
-    fn test_tex_to_dds() {
-        let mut data = std::fs::read("test_files/ch04_000_0000_1001_ALBD.tex.241106027").unwrap();
-        let mut reader = std::io::Cursor::new(&mut data);
-        let tex = Tex::from_reader(&mut reader).unwrap();
-        tex.to_dds(tex.header.mipmap_count as usize).unwrap();
-    }
-
-    #[cfg(feature = "image")]
-    #[test]
-    fn test_tex_to_rgba_image() {
-        let mut data = std::fs::read("test_files/ch04_000_0000_1001_ALBD.tex.241106027").unwrap();
-        let mut reader = std::io::Cursor::new(&mut data);
-        let tex = Tex::from_reader(&mut reader).unwrap();
-        let image = tex.to_rgba_image(0).unwrap();
-        image
-            .save("test_files/ch04_000_0000_1001_ALBD.png")
-            .unwrap();
-    }
-}
+mod tests;
